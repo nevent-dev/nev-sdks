@@ -427,8 +427,9 @@ test('iniciar rechaza un sitio que no es el del inventario', async (t) => {
 
 // ---- Verificación por HTTP ----
 
-// Doble de fetch que sirve una publicación. `cambiar(ruta, respuesta)` altera lo que contesta; en `https`, null
-// quita la cabecera y una lista la repite.
+// Doble de fetch que sirve una publicación, con los 404 sin Strict-Transport-Security, como Azure.
+// `cambiar(ruta, respuesta, opciones)` altera lo que contesta; en `https`, null quita la cabecera y una lista la
+// repite.
 function web(publicacion, cambiar = () => ({})) {
   const fichas = new Map(leerManifiesto(publicacion).inventario.map((f) => [`/${f.ruta}`, f]));
   const deLaWeb = leerConfiguracion(publicacion).globalHeaders?.['Strict-Transport-Security'] ?? HTTPS_DE_AZURE;
@@ -445,7 +446,7 @@ function web(publicacion, cambiar = () => ({})) {
       respuesta = { status: 200, tipo: 'text/html', texto: PORTADA };
     }
     const { status, tipo, cache, cors, https, texto } =
-      { https: deLaWeb, ...respuesta, ...cambiar(ruta, respuesta) };
+      { https: respuesta.status === 404 ? null : deLaWeb, ...respuesta, ...cambiar(ruta, respuesta, opciones) };
     const headers = new Headers({ 'content-type': tipo });
     for (const valor of [https ?? []].flat()) headers.append('strict-transport-security', valor);
     if (cache) headers.set('cache-control', cache);
@@ -510,7 +511,7 @@ test('verificar detecta contenido, cabeceras, portada y rutas que debían desapa
   await rechazar('verificar', { publicacion: tres, url: WEB, anterior: uno }, 'publicacion', 'otra_publicacion');
 });
 
-test('en el formato 2, verificar exige la cabecera exacta y única en todas las respuestas', async (t) => {
+test('en el formato 2, verificar exige la cabecera exacta y única allí donde venga o deba venir', async (t) => {
   const { dos, tres, tercera } = await encadenar(t);
   const exacta = 'max-age=10886400';
   const total = tercera.ficheros + 4 + 1;
@@ -522,8 +523,9 @@ test('en el formato 2, verificar exige la cabecera exacta y única en todas las 
     assert.deepEqual([codigo, ok, https], [1, false, { total, fallos }]);
     assert.deepEqual([contenido, cabeceras, ausencias.fallos, retiradas.fallos], [null, [], [], []]);
   };
+  // Los tres 404 esperados sí pueden ir sin ella: la configuración, la ruta que no existe y la retirada.
+  await exigir(() => ({ https: null }), [{ clase: 'https_ausente', n: total - 3 }]);
   const casos = [
-    [null, 'https_ausente'],
     ['', 'https_distinto'],
     [HTTPS_DE_AZURE, 'https_distinto'],
     [`${exacta}; includeSubDomains`, 'https_distinto'],
@@ -541,6 +543,48 @@ test('en el formato 2, verificar exige la cabecera exacta y única en todas las 
   for (const una of ['/widget/v1/loader.js', '/', '/archivo-que-no-existe.js', `/${panel('uno')}`]) {
     await exigir((ruta) => (ruta === una ? { https: HTTPS_DE_AZURE } : {}), [{ clase: 'https_distinto', n: 1 }]);
   }
+});
+
+test('en el formato 2, la cabecera solo puede faltar en el 404 de una ruta que no debe existir', async (t) => {
+  const { dos, tres, tercera } = await encadenar(t);
+  const exacta = 'max-age=10886400';
+  const medir = async (cambiar) =>
+    (await ejecutar('verificar', { publicacion: tres, url: WEB, anterior: dos }, web(tres, cambiar).solicitar)).datos;
+  const en = (buscada, cambio) => (ruta) => (ruta === buscada ? cambio : {});
+  const falta = (n) => [{ clase: 'https_ausente', n }];
+
+  assert.equal((await medir()).ok, true, 'los 404 sin ella');
+  assert.equal((await medir(() => ({ https: exacta }))).ok, true, 'los 404 con la misma que lo demás');
+
+  const malas = [['', 'https_distinto'], [HTTPS_DE_AZURE, 'https_distinto'], [[exacta, exacta], 'https_repetido']];
+  for (const ausente of ['/staticwebapp.config.json', '/archivo-que-no-existe.js', `/${panel('uno')}`]) {
+    for (const [https, clase] of malas) {
+      const datos = await medir(en(ausente, { https }));
+      assert.deepEqual([datos.ok, datos.https.fallos], [false, [{ clase, n: 1 }]]);
+    }
+    // Con otro código tiene que venir, aunque también esté cerrada.
+    for (const status of [401, 403]) {
+      const { ok, ausencias, retiradas, https } = await medir(en(ausente, { status }));
+      assert.deepEqual([ok, ausencias.fallos, retiradas.fallos, https.fallos], [false, [], [], falta(1)]);
+    }
+    assert.deepEqual((await medir(en(ausente, { status: 200 }))).https.fallos, falta(1));
+  }
+
+  // Un 404 donde tenía que haber algo no es una ausencia esperada.
+  const loader = 'widget/v1/loader.js';
+  const perdido = await medir(en(`/${loader}`, { status: 404, https: null }));
+  const indice = leerManifiesto(tres).inventario.findIndex(({ ruta }) => ruta === loader);
+  assert.deepEqual([perdido.contenido, perdido.https.fallos], [{ clase: 'estado', indice }, falta(1)]);
+  for (const portada of ['/', '/index.html']) {
+    const { ok, ausencias, https } = await medir(en(portada, { status: 404, https: null }));
+    assert.deepEqual([ok, ausencias.fallos, https.fallos], [false, [], falta(1)]);
+  }
+
+  // Los ficheros se piden con Origin y lo demás sin él: se nota si falta solo en unas u otras.
+  const segunOrigin = (conOrigin) => (ruta, respuesta, { headers }) =>
+    ((headers?.Origin !== undefined) === conOrigin ? { https: null } : {});
+  assert.deepEqual((await medir(segunOrigin(true))).https.fallos, falta(tercera.ficheros));
+  assert.deepEqual((await medir(segunOrigin(false))).https.fallos, falta(2), 'las dos portadas');
 });
 
 // ---- Línea de órdenes ----

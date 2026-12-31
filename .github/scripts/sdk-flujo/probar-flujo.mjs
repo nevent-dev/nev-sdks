@@ -137,10 +137,10 @@ function crearAlmacen() {
   return almacen;
 }
 
-// La web sirve el último sitio que se le ha subido, con su Strict-Transport-Security o el de `web.https`.
+// La web sirve el último sitio que se le ha subido, con su Strict-Transport-Security o el de `web.https`. Como
+// Azure, no lo pone en los 404.
 function servir(web, url) {
   const { globalHeaders } = leerJson(configuracionDe(web.publicacion));
-  const https = web.https ?? globalHeaders?.['Strict-Transport-Security'] ?? HTTPS_DE_AZURE;
   const ruta = url.slice(WEB.length + 1);
   const ficha = web.publicacion && leerPublicacion(web.publicacion).datos.inventario.find((f) => f.ruta === ruta);
   let [status, texto, headers] = [404, '<h1>404</h1>', { 'content-type': 'text/html' }];
@@ -151,6 +151,8 @@ function servir(web, url) {
   } else if (!web.raizCerrada && (ruta === '' || ruta === 'index.html')) {
     [status, texto] = [200, PORTADA];
   }
+  const deLaWeb = status === 404 ? [] : globalHeaders?.['Strict-Transport-Security'] ?? HTTPS_DE_AZURE;
+  const https = web.https ?? deLaWeb;
   const cabeceras = new Headers(headers);
   for (const valor of [https].flat()) cabeceras.append('strict-transport-security', valor);
   return { status, redirected: false, url, headers: cabeceras, body: new Blob([texto]).stream() };
@@ -358,11 +360,12 @@ test('sobre una vigente de formato 1 se sube el mismo lote una vez; después se 
   assert.equal(leerPublicacion(recuperacion).id, candidata.recuperacion);
   exigirFormatoVigente(recuperacion);
 
-  // Los ficheros son los mismos: si la web sigue con la configuración anterior, solo lo dice la cabecera.
+  // Los ficheros son los mismos: si la web sigue con la configuración anterior, solo lo dice la cabecera, en los
+  // ficheros y las dos portadas. Los dos 404 no la llevan.
   const orden = { entrega: opciones.entrega, anterior: join(opciones.trabajo, 'anterior') };
   const { codigo, datos } = await ejecutar('verificar', orden);
   assert.deepEqual([codigo, datos.contenido, datos.cabeceras, datos.https],
-    [1, null, [], { total: 26, fallos: [{ clase: 'https_distinto', n: 26 }] }]);
+    [1, null, [], { total: 26, fallos: [{ clase: 'https_distinto', n: 24 }] }]);
   web.publicacion = opciones.entrega;
   await hacer('verificar', orden);
   await aceptar(opciones, 'publicar');
@@ -444,6 +447,10 @@ test('con otro Strict-Transport-Security, ni se publica sobre la vigente ni se v
     const { codigo, datos } = await ejecutar('verificar', orden);
     assert.deepEqual([codigo, datos.ok, datos.https.fallos], [1, false, [{ clase, n: datos.https.total }]]);
   }
+  web.https = []; // en ninguna respuesta: solo se admite en los 404 esperados
+  const { codigo, datos } = await ejecutar('verificar', orden);
+  const esperados = 2 + datos.retiradas.total;
+  assert.deepEqual([codigo, datos.https.fallos], [1, [{ clase: 'https_ausente', n: datos.https.total - esperados }]]);
   web.https = undefined;
   await hacer('verificar', orden);
   await aceptar(opciones, 'publicar');
@@ -464,6 +471,7 @@ test('una candidata pendiente impide publicar; continuar la recupera igual y se 
   assert.deepEqual(almacen.blobs, antes);
 
   web.publicacion = entrega;
+  await hacer('verificar', { entrega, anterior: join(trabajo, 'anterior') });
   await aceptar({ entrega, ejecucion, intento }, 'continuar');
   assert.equal(puntero().vigente, pendiente.id);
 });
