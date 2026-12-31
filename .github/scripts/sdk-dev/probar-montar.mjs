@@ -10,6 +10,8 @@ import test from 'node:test';
 import { montar } from './montar.mjs';
 import { generar } from './rutas.mjs';
 
+const HTTPS_SOLO_AQUI = { 'Strict-Transport-Security': 'max-age=10886400' };
+
 const MARCA = 'NO-DEBE-SALIR';
 const CONFIG = 'staticwebapp.config.json';
 const LOADER = 'widget/v1/loader.js';
@@ -117,7 +119,7 @@ test('monta exactamente lo declarado y la configuración, con permisos privados'
     bytes: inventario.reduce((suma, e) => suma + e.bytes, 0),
     sha256Config: sha256(config),
   });
-  assert.deepEqual(JSON.parse(config.toString('utf8')), generar(inventario));
+  assert.deepEqual(JSON.parse(config.toString('utf8')), { globalHeaders: HTTPS_SOLO_AQUI, ...generar(inventario) });
 
   const esperado = { [CONFIG]: `${sha256(config)} 600` };
   for (const { ruta, sha256: huella } of inventario) {

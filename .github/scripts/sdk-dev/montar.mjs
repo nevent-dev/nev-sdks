@@ -6,7 +6,7 @@ import {
   readFileSync, readdirSync, realpathSync, writeFileSync,
 } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { generar } from './rutas.mjs';
+import { FORMATO, configurar } from './rutas.mjs';
 
 const CONFIGURACION = 'staticwebapp.config.json';
 const LECTURA = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -45,9 +45,9 @@ const permisosDe = (estado) => Number(estado.mode & 0o777n);
 
 // ---- Preparación, sin tocar el disco ----
 
-function configurar(inventario) {
+function redactarConfiguracion(inventario) {
   try {
-    return Buffer.from(`${JSON.stringify(generar(inventario), null, 2)}\n`, 'utf8');
+    return Buffer.from(`${JSON.stringify(configurar(inventario, FORMATO), null, 2)}\n`, 'utf8');
   } catch (error) {
     const fallos = Array.isArray(error?.fallos) ? error.fallos.map(({ clase, n }) => ({ clase, n })) : [];
     return detener('inventario', fallos);
@@ -162,14 +162,14 @@ function comprobarDestino(destino, creada, carpetas, ficheros) {
 }
 
 /**
- * Crea `destino` con los ficheros del inventario, copiados de `origen`, y su configuración.
+ * Crea `destino` con los ficheros del inventario, copiados de `origen`, y la configuración del formato vigente.
  * Devuelve {n, bytes, sha256Config}: n y bytes son los del inventario, sin contar la configuración.
  * Lanza un error con `clase` y `destinoCreado`; con clase "inventario", también `fallos`.
  */
 export function montar(inventario, origen, destino) {
   let creado = false;
   try {
-    const config = configurar(inventario);
+    const config = redactarConfiguracion(inventario);
     const sha256Config = sha256(config);
     const ficheros = inventario.map(({ ruta, bytes, sha256: huella }) => ({ ruta, bytes, sha256: huella }));
     const carpetas = carpetasDe(ficheros);

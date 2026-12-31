@@ -17,6 +17,9 @@ import { politica } from './politica.mjs';
 const CONFIGURACION = 'staticwebapp.config.json';
 const PORTADA = '<!-- SDK -->\n';
 const WEB = 'https://sdk.example.test';
+const HTTPS_SOLO_AQUI = { 'Strict-Transport-Security': 'max-age=10886400' };
+// Lo que pone Azure si la configuración no dice nada.
+const HTTPS_DE_AZURE = 'max-age=10886400; includeSubDomains; preload';
 const PERMANENTE = /^(?:(?:subs|chatbot)\/v\d|chatbot\/latest\/locales\/)/;
 const COMUN = 'widget/v1/assets/comun.css';
 const panel = (texto) => `widget/v1/assets/panel-${texto}.js`;
@@ -112,6 +115,20 @@ const leerCarpeta = (carpeta) => Object.fromEntries(
 const manifiestoDe = (publicacion) => join(publicacion, 'privado/publicacion.json');
 const leerManifiesto = (publicacion) => JSON.parse(fs.readFileSync(manifiestoDe(publicacion), 'utf8'));
 
+const configuracionDe = (publicacion) => join(publicacion, 'publicable/sitio', CONFIGURACION);
+const leerConfiguracion = (publicacion) => JSON.parse(fs.readFileSync(configuracionDe(publicacion), 'utf8'));
+const enJson = (datos) => `${JSON.stringify(datos, null, 2)}\n`;
+
+// Deja una publicación como las que se archivaron en el formato 1 y devuelve su id.
+function pasarAFormatoUno(publicacion) {
+  const { globalHeaders, ...configuracion } = leerConfiguracion(publicacion);
+  assert.deepEqual(globalHeaders, HTTPS_SOLO_AQUI);
+  fs.writeFileSync(configuracionDe(publicacion), enJson(configuracion));
+  const manifiesto = enJson({ ...leerManifiesto(publicacion), formato: 1 });
+  fs.writeFileSync(manifiestoDe(publicacion), manifiesto);
+  return sha256(manifiesto);
+}
+
 // Lo que se sirve, tras comprobar que la portada y la configuración están.
 function leerSitio(publicacion) {
   assert.deepEqual(fs.readdirSync(join(publicacion, 'publicable')), ['sitio']);
@@ -191,9 +208,10 @@ test('iniciar adopta lo publicado, con los .cjs ya como JavaScript', async (t) =
 
   const { inventario, ...resto } = leerManifiesto(uno);
   assert.deepEqual(resto, {
-    formato: 1, tipo: 'inicial', revision: null, anterior: null, alias: { subs: 'v1.0.0', chatbot: 'v2.0.0' },
+    formato: 2, tipo: 'inicial', revision: null, anterior: null, alias: { subs: 'v1.0.0', chatbot: 'v2.0.0' },
     lote: inventario, widgetConservados: [],
   });
+  assert.deepEqual(leerConfiguracion(uno).globalHeaders, HTTPS_SOLO_AQUI);
   assert.ok(inventario.filter(({ ruta }) => ruta.endsWith('.cjs')).every(({ tipo }) => tipo === 'text/javascript'));
 
   const { orden, ...resumen } = inicial;
@@ -250,6 +268,47 @@ test('volver recupera el lote archivado sin compilar y sin perder lo publicado d
   const otra = join(raiz, 'vuelta-dos');
   assert.equal((await hacer('volver', { anterior: tres, elegida: dos, salida: otra })).revision, REVISION.dos);
   assert.deepEqual(leerSitio(otra), { ...todas, ...soloPanel(TRES), ...desplegar(DOS) });
+});
+
+test('lo archivado en formato 1 se comprueba tal cual, y lo que sale de ello lleva el formato 2', async (t) => {
+  const { raiz, uno, inicial } = await empezar(t);
+  const id = pasarAFormatoUno(uno);
+  assert.notEqual(id, inicial.id);
+  const antes = leerCarpeta(uno);
+  assert.deepEqual(await hacer('comprobar', { publicacion: uno, id }), { ...inicial, orden: 'comprobar', id });
+
+  // Se puede seguir comparando con lo que sirve la web, sin exigirle la cabecera que no fijaba.
+  assert.equal((await hacer('verificar', { publicacion: uno, url: WEB }, web(uno).solicitar)).https, null);
+
+  const deVigente = (publicacion) => {
+    assert.equal(leerManifiesto(publicacion).formato, 2);
+    assert.deepEqual(leerConfiguracion(publicacion).globalHeaders, HTTPS_SOLO_AQUI);
+  };
+  const repetida = preparar(raiz, uno, { ...UNO, fecha: DOS.fecha }, 'repetida');
+  assert.equal((await hacer('preparar', repetida)).anterior, id);
+  deVigente(repetida.salida);
+  assert.deepEqual(leerSitio(repetida.salida), desplegar(UNO));
+
+  const deDos = preparar(raiz, uno, DOS);
+  const { id: idDos, ficheros } = await hacer('preparar', deDos);
+  deVigente(deDos.salida);
+  const r = await hacer('verificar', { publicacion: deDos.salida, url: WEB, anterior: uno }, web(deDos.salida).solicitar);
+  assert.equal(r.comprobados, ficheros);
+
+  // Volver a la del formato 1, y también desde ella misma.
+  for (const [nombre, anterior, idAnterior] of [['vuelta', deDos.salida, idDos], ['misma', uno, id]]) {
+    const salida = join(raiz, nombre);
+    const vuelta = await hacer('volver', { anterior, elegida: uno, salida });
+    assert.deepEqual([vuelta.tipo, vuelta.anterior, vuelta.alias], ['vuelta', idAnterior, inicial.alias]);
+    deVigente(salida);
+  }
+  assert.deepEqual(leerCarpeta(uno), antes, 'la archivada no se toca');
+
+  // Un sitio sin la cabecera ya no sirve para empezar.
+  await rechazar('iniciar', {
+    sitio: join(uno, 'publicable/sitio'), inventario: join(raiz, 'inventario.json'), salida: join(raiz, 'otra'),
+  }, 'sitio', 'configuracion_distinta');
+  assert.ok(!fs.existsSync(join(raiz, 'otra')));
 });
 
 // ---- Rechazos al preparar ----
@@ -318,6 +377,9 @@ test('comprobar detecta cualquier cambio en el sitio o en el manifiesto', async 
     cambiar(datos);
     fs.writeFileSync(manifiestoDe(copia), JSON.stringify(datos));
   };
+  const cabeceras = (globalHeaders) => (copia) =>
+    fs.writeFileSync(configuracionDe(copia), enJson({ ...leerConfiguracion(copia), globalHeaders }));
+  const conHttps = (valor) => cabeceras({ 'Strict-Transport-Security': valor });
   const casos = [
     [(c) => fs.writeFileSync(join(c, loader), 'void "UNO";\n'), 'sitio', 'no_integra', [{ clase: 'datos_corruptos', n: 1 }]],
     [(c) => fs.rmSync(join(c, loader)), 'sitio', 'ficheros_distintos', [{ clase: 'faltan', n: 1 }]],
@@ -329,7 +391,15 @@ test('comprobar detecta cualquier cambio en el sitio o en el manifiesto', async 
     [(c) => fs.appendFileSync(join(c, 'publicable/sitio', CONFIGURACION), '\n'), 'sitio', 'configuracion_distinta'],
     [(c) => fs.rmSync(manifiestoDe(c)), 'manifiesto', 'fichero_ausente'],
     [(c) => fs.writeFileSync(manifiestoDe(c), '{'), 'manifiesto', 'json_no_valido'],
-    [manifiesto((d) => { d.formato = 2; }), 'manifiesto', 'formato_desconocido'],
+    // Cada formato admite solo su configuración: ni la del otro ni una parecida.
+    [manifiesto((d) => { d.formato = 1; }), 'sitio', 'configuracion_distinta'],
+    [cabeceras(undefined), 'sitio', 'configuracion_distinta'],
+    [conHttps('max-age=10886400; includeSubDomains'), 'sitio', 'configuracion_distinta'],
+    [conHttps('max-age=10886400; includeSubDomains; preload'), 'sitio', 'configuracion_distinta'],
+    [conHttps('max-age=0'), 'sitio', 'configuracion_distinta'],
+    [manifiesto((d) => { d.formato = 3; }), 'manifiesto', 'formato_desconocido'],
+    [manifiesto((d) => { d.formato = '2'; }), 'manifiesto', 'formato_desconocido'],
+    [manifiesto((d) => { delete d.formato; }), 'manifiesto', 'formato_desconocido'],
     [manifiesto((d) => { d.otro = 1; }), 'manifiesto', 'formato_desconocido'],
     [manifiesto((d) => { d.anterior = 'a'.repeat(64); }), 'manifiesto', 'procedencia_no_valida'],
     [manifiesto((d) => { d.lote.pop(); }), 'manifiesto', 'lote_distinto'],
@@ -357,9 +427,11 @@ test('iniciar rechaza un sitio que no es el del inventario', async (t) => {
 
 // ---- Verificación por HTTP ----
 
-// Doble de fetch que sirve una publicación. `cambiar(ruta, respuesta)` altera lo que contesta.
+// Doble de fetch que sirve una publicación. `cambiar(ruta, respuesta)` altera lo que contesta; en `https`, null
+// quita la cabecera y una lista la repite.
 function web(publicacion, cambiar = () => ({})) {
   const fichas = new Map(leerManifiesto(publicacion).inventario.map((f) => [`/${f.ruta}`, f]));
+  const deLaWeb = leerConfiguracion(publicacion).globalHeaders?.['Strict-Transport-Security'] ?? HTTPS_DE_AZURE;
   const llamadas = [];
   const solicitar = async (url, opciones) => {
     const ruta = url.slice(WEB.length);
@@ -372,8 +444,10 @@ function web(publicacion, cambiar = () => ({})) {
     } else if (ruta === '/' || ruta === '/index.html') {
       respuesta = { status: 200, tipo: 'text/html', texto: PORTADA };
     }
-    const { status, tipo, cache, cors, texto } = { ...respuesta, ...cambiar(ruta, respuesta) };
+    const { status, tipo, cache, cors, https, texto } =
+      { https: deLaWeb, ...respuesta, ...cambiar(ruta, respuesta) };
     const headers = new Headers({ 'content-type': tipo });
+    for (const valor of [https ?? []].flat()) headers.append('strict-transport-security', valor);
     if (cache) headers.set('cache-control', cache);
     if (cors) headers.set('access-control-allow-origin', cors);
     return { status, redirected: false, url, headers, body: new Blob([texto]).stream() };
@@ -389,6 +463,7 @@ test('verificar acredita todo lo publicado, las ausencias y lo retirado', async 
     ok: true, orden: 'verificar', id: tercera.id, comprobados: tercera.ficheros, contenido: null, cabeceras: [],
     ausencias: { estados: [200, 200, 404, 404], raizVacia: 2, fallos: [] },
     retiradas: { total: 1, fallos: [] }, // el panel de la primera
+    https: { total: tercera.ficheros + 4 + 1, fallos: [] },
   });
   assert.equal(llamadas.length, tercera.ficheros + 4 + 1);
   assert.ok(llamadas.every(({ method, redirect, credentials }) =>
@@ -433,6 +508,39 @@ test('verificar detecta contenido, cabeceras, portada y rutas que debían desapa
   // Ni una petición si la dirección no vale o la anterior no es aquella de la que parte.
   await rechazar('verificar', { publicacion: tres, url: `${WEB}/` }, 'url', 'no_valida');
   await rechazar('verificar', { publicacion: tres, url: WEB, anterior: uno }, 'publicacion', 'otra_publicacion');
+});
+
+test('en el formato 2, verificar exige la cabecera exacta y única en todas las respuestas', async (t) => {
+  const { dos, tres, tercera } = await encadenar(t);
+  const exacta = 'max-age=10886400';
+  const total = tercera.ficheros + 4 + 1;
+  // Falla solo por la cabecera: todo lo demás está bien.
+  const exigir = async (cambiar, fallos) => {
+    const { codigo, datos } = await ejecutar('verificar', { publicacion: tres, url: WEB, anterior: dos },
+      web(tres, cambiar).solicitar);
+    const { ok, contenido, cabeceras, ausencias, retiradas, https } = datos;
+    assert.deepEqual([codigo, ok, https], [1, false, { total, fallos }]);
+    assert.deepEqual([contenido, cabeceras, ausencias.fallos, retiradas.fallos], [null, [], [], []]);
+  };
+  const casos = [
+    [null, 'https_ausente'],
+    ['', 'https_distinto'],
+    [HTTPS_DE_AZURE, 'https_distinto'],
+    [`${exacta}; includeSubDomains`, 'https_distinto'],
+    [`${exacta}; preload`, 'https_distinto'],
+    [`${exacta}; ${exacta}`, 'https_distinto'],
+    ['max-age=0', 'https_distinto'],
+    ['max-age=31536000', 'https_distinto'],
+    [[exacta, exacta], 'https_repetido'],
+    [[exacta, HTTPS_DE_AZURE], 'https_repetido'],
+    [[HTTPS_DE_AZURE, exacta], 'https_repetido'],
+  ];
+  for (const [https, clase] of casos) await exigir(() => ({ https }), [{ clase, n: total }]);
+
+  // Basta una respuesta: un fichero, la portada, una ruta que no existe o una retirada.
+  for (const una of ['/widget/v1/loader.js', '/', '/archivo-que-no-existe.js', `/${panel('uno')}`]) {
+    await exigir((ruta) => (ruta === una ? { https: HTTPS_DE_AZURE } : {}), [{ clase: 'https_distinto', n: 1 }]);
+  }
 });
 
 // ---- Línea de órdenes ----

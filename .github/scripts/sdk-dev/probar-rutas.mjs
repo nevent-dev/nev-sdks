@@ -2,7 +2,7 @@
 // Sin red ni disco. Uso: node probar-rutas.mjs
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { generar } from './rutas.mjs';
+import { FORMATO, FORMATOS, configurar, generar } from './rutas.mjs';
 
 const ANUAL = 'public, max-age=31536000, immutable';
 const CORTA = 'public, max-age=300';
@@ -95,6 +95,19 @@ test('configuración completa, escrita a mano', () => {
       '.woff2': 'font/woff2',
     },
   });
+});
+
+test('formatos: el 1 es la configuración de siempre y el 2 solo le añade HTTPS para el propio dominio', () => {
+  assert.deepEqual([FORMATO, FORMATOS], [2, [1, 2]]);
+  const base = generar(inventario());
+  // Como texto: el orden de los campos cuenta, porque lo archivado se compara byte a byte.
+  assert.equal(JSON.stringify(configurar(inventario(), 1)), JSON.stringify(base));
+  const { globalHeaders, ...resto } = configurar(inventario(), 2);
+  assert.deepEqual(globalHeaders, { 'Strict-Transport-Security': 'max-age=10886400' });
+  assert.equal(JSON.stringify(resto), JSON.stringify(base));
+  for (const formato of [undefined, null, 0, 3, '1', '2']) {
+    assert.throws(() => configurar(inventario(), formato), { message: 'formato desconocido' });
+  }
 });
 
 test('simulador: cada fichero recibe su cache, su CORS y su tipo', () => {
