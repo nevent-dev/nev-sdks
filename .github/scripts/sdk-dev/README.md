@@ -7,10 +7,19 @@ No publica, no guarda nada fuera de las carpetas que se le indican y no usa cred
 ## Una publicación
 
 - `publicable/sitio/`: lo único que se sube. Lleva las bibliotecas, `staticwebapp.config.json` y un `index.html` sin contenido.
-- `privado/publicacion.json`: el manifiesto. Lleva el inventario, el lote vigente, la revisión y la publicación anterior. No se sube.
+- `privado/publicacion.json`: el manifiesto. Lleva el formato, el inventario, el lote vigente, la revisión y la publicación anterior. No se sube.
 - `trabajo/`: pasos intermedios. Se puede descartar.
 
 El `id` de una publicación es el SHA-256 de su manifiesto. Para poder continuar desde ella o volver a ella hay que archivar `publicable/` y `privado/`.
+
+### Formato
+
+El formato del manifiesto fija la configuración que corresponde al sitio, y `comprobar` no admite otra:
+
+- `2`: el de toda publicación que se forme, también al volver a una de formato 1. Añade `Strict-Transport-Security: max-age=10886400` a todas las respuestas. Sin ella, Azure pone la suya, que alcanza a los subdominios.
+- `1`: sin esa cabecera. Solo se lee: vale como `--anterior` o `--elegida`.
+
+En el formato 2, `verificar` exige esa cabecera, una sola vez y con ese valor exacto, en todas las respuestas, también en la portada y en los 404. En `https` cuenta las que no cumplen: `https_ausente`, `https_repetido` o `https_distinto`. En el formato 1 no la mira y `https` es `null`.
 
 ## Órdenes
 

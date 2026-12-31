@@ -11,6 +11,7 @@ import { inventariar } from '../sdk-dev/inventariar.mjs';
 import { montar } from '../sdk-dev/montar.mjs';
 import { politica } from '../sdk-dev/politica.mjs';
 import { iniciar, leerPublicacion, volver } from '../sdk-dev/publicacion.mjs';
+import { comprimir } from './archivo.mjs';
 import { principal } from './cli.mjs';
 
 const CUENTA = 'cuentadeprueba';
@@ -22,6 +23,9 @@ const ACCESO_GITHUB = 'acceso-de-github';
 const CADUCIDAD_MS = 330_000;
 const PORTADA = '<!-- SDK -->\n';
 const PUNTERO = 'sdk-estado/actual.json';
+const HTTPS_SOLO_AQUI = { 'Strict-Transport-Security': 'max-age=10886400' };
+// Lo que pone Azure si la configuración no dice nada.
+const HTTPS_DE_AZURE = 'max-age=10886400; includeSubDomains; preload';
 // Contenido dudoso, y un indicio de credencial. Son relleno.
 const INCRUSTADO = `.a { src: url(data:font/woff2;base64,${'A'.repeat(64)}); }\n`;
 const CREDENCIAL = `.a { content: "${['wh', 'sec_'].join('')}${'a'.repeat(32)}"; }\n`;
@@ -82,6 +86,27 @@ function guardarPaquetes(carpeta, datos) {
   return carpeta;
 }
 
+// ---- Formatos ----
+
+const manifiestoDe = (publicacion) => join(publicacion, 'privado/publicacion.json');
+const configuracionDe = (publicacion) => join(publicacion, 'publicable/sitio/staticwebapp.config.json');
+const leerJson = (fichero) => JSON.parse(fs.readFileSync(fichero, 'utf8'));
+
+// Deja una publicación como las que se archivaron en el formato 1 y devuelve su id.
+function pasarAFormatoUno(publicacion) {
+  const guardarJson = (fichero, datos) => fs.writeFileSync(fichero, `${JSON.stringify(datos, null, 2)}\n`);
+  const { globalHeaders, ...configuracion } = leerJson(configuracionDe(publicacion));
+  assert.deepEqual(globalHeaders, HTTPS_SOLO_AQUI);
+  guardarJson(configuracionDe(publicacion), configuracion);
+  guardarJson(manifiestoDe(publicacion), { ...leerJson(manifiestoDe(publicacion)), formato: 1 });
+  return leerPublicacion(publicacion).id;
+}
+
+function exigirFormatoVigente(publicacion) {
+  assert.equal(leerJson(manifiestoDe(publicacion)).formato, 2);
+  assert.deepEqual(leerJson(configuracionDe(publicacion)).globalHeaders, HTTPS_SOLO_AQUI);
+}
+
 // ---- Dobles ----
 
 // Blob Storage con sus condiciones. Solo entiende GET y PUT: cualquier otro método es un fallo de la prueba.
@@ -112,8 +137,10 @@ function crearAlmacen() {
   return almacen;
 }
 
-// La web sirve el último sitio que se le ha subido.
+// La web sirve el último sitio que se le ha subido, con su Strict-Transport-Security o el de `web.https`.
 function servir(web, url) {
+  const { globalHeaders } = leerJson(configuracionDe(web.publicacion));
+  const https = web.https ?? globalHeaders?.['Strict-Transport-Security'] ?? HTTPS_DE_AZURE;
   const ruta = url.slice(WEB.length + 1);
   const ficha = web.publicacion && leerPublicacion(web.publicacion).datos.inventario.find((f) => f.ruta === ruta);
   let [status, texto, headers] = [404, '<h1>404</h1>', { 'content-type': 'text/html' }];
@@ -124,12 +151,14 @@ function servir(web, url) {
   } else if (!web.raizCerrada && (ruta === '' || ruta === 'index.html')) {
     [status, texto] = [200, PORTADA];
   }
-  return { status, redirected: false, url, headers: new Headers(headers), body: new Blob([texto]).stream() };
+  const cabeceras = new Headers(headers);
+  for (const valor of [https].flat()) cabeceras.append('strict-transport-security', valor);
+  return { status, redirected: false, url, headers: cabeceras, body: new Blob([texto]).stream() };
 }
 
 // ---- Escenario ----
 
-async function preparar(t, inicial = UNO) {
+async function preparar(t, inicial = UNO, { formatoUno = false } = {}) {
   // realpath: en macOS la carpeta temporal cuelga de un enlace.
   const raiz = fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'probar-flujo-'));
   t.after(() => fs.rmSync(raiz, { recursive: true, force: true }));
@@ -229,7 +258,8 @@ async function preparar(t, inicial = UNO) {
   fs.writeFileSync(join(raiz, 'sitio/index.html'), PORTADA);
   fs.writeFileSync(join(raiz, 'inventario.json'), JSON.stringify(inventario));
   const semilla = join(raiz, 'semilla');
-  const { id } = iniciar({ sitio: join(raiz, 'sitio'), inventario: join(raiz, 'inventario.json'), salida: semilla });
+  const formada = iniciar({ sitio: join(raiz, 'sitio'), inventario: join(raiz, 'inventario.json'), salida: semilla });
+  const id = formatoUno ? pasarAFormatoUno(semilla) : formada.id;
   web.publicacion = semilla;
 
   const sembrar = () => ({ publicacion: semilla, id, trabajo: nueva().trabajo });
@@ -239,8 +269,8 @@ async function preparar(t, inicial = UNO) {
   };
 }
 
-async function sembrado(t, inicial) {
-  const escenario = await preparar(t, inicial);
+async function sembrado(t, inicial, opciones) {
+  const escenario = await preparar(t, inicial, opciones);
   await escenario.hacer('sembrar', escenario.sembrar());
   return escenario;
 }
@@ -309,6 +339,114 @@ test('volver recupera un lote aceptado y conserva las versiones posteriores', as
   web.publicacion = opciones.entrega;
   await aceptar(opciones, 'volver');
   assert.deepEqual(puntero(), { formato: 1, vigente: vuelta.id, candidata: null });
+});
+
+// ---- Paso del formato 1 al 2 ----
+
+test('sobre una vigente de formato 1 se sube el mismo lote una vez; después se omite', async (t) => {
+  const { almacen, web, id, semilla, hacer, ejecutar, nueva, compilada, aceptar, publicarYAceptar, puntero } =
+    await sembrado(t, UNO, { formatoUno: true });
+  const misma = { ...UNO, fecha: DOS.fecha };
+  const opciones = await compilada(misma);
+  const candidata = await hacer('publicar', opciones);
+  assert.deepEqual([candidata.subir, candidata.anterior], [true, id]);
+  assert.deepEqual(candidata.cambios, { conservadas: 22, nuevas: 0, retiradas: 0 });
+  exigirFormatoVigente(opciones.entrega);
+  assert.deepEqual(leerPublicacion(opciones.entrega).datos.inventario, leerPublicacion(semilla).datos.inventario);
+  // La vuelta que se archiva por si falla tampoco es la de formato 1.
+  const recuperacion = join(opciones.trabajo, 'recuperacion-releida');
+  assert.equal(leerPublicacion(recuperacion).id, candidata.recuperacion);
+  exigirFormatoVigente(recuperacion);
+
+  // Los ficheros son los mismos: si la web sigue con la configuración anterior, solo lo dice la cabecera.
+  const orden = { entrega: opciones.entrega, anterior: join(opciones.trabajo, 'anterior') };
+  const { codigo, datos } = await ejecutar('verificar', orden);
+  assert.deepEqual([codigo, datos.contenido, datos.cabeceras, datos.https],
+    [1, null, [], { total: 26, fallos: [{ clase: 'https_distinto', n: 26 }] }]);
+  web.publicacion = opciones.entrega;
+  await hacer('verificar', orden);
+  await aceptar(opciones, 'publicar');
+  const antes = new Map(almacen.blobs);
+  assert.deepEqual(await hacer('publicar', await compilada(misma)),
+    { ok: true, orden: 'publicar', subir: false, id: candidata.id });
+  assert.deepEqual(almacen.blobs, antes);
+
+  // Y más adelante se puede volver a la de formato 1, sin subirla a ella.
+  await publicarYAceptar(DOS);
+  const deVuelta = nueva();
+  const vuelta = await hacer('volver', { ...deVuelta, elegida: id });
+  assert.notEqual(vuelta.id, id);
+  assert.deepEqual(vuelta.alias, { subs: 'v1.0.0', chatbot: 'v2.0.0' });
+  exigirFormatoVigente(deVuelta.entrega);
+  web.publicacion = deVuelta.entrega;
+  await aceptar(deVuelta, 'volver');
+  assert.equal(puntero().vigente, vuelta.id);
+});
+
+test('volver a la propia vigente de formato 1 la pasa al 2 sin compilar', async (t) => {
+  const { id, semilla, hacer, nueva } = await sembrado(t, UNO, { formatoUno: true });
+  const opciones = nueva();
+  const vuelta = await hacer('volver', { ...opciones, elegida: id });
+  assert.deepEqual([vuelta.subir, vuelta.anterior], [true, id]);
+  exigirFormatoVigente(opciones.entrega);
+  assert.deepEqual(rutas(opciones.entrega), rutas(semilla));
+});
+
+test('una candidata pendiente de formato 1 no se sube otra vez, pero se vuelve desde ella', async (t) => {
+  const { almacen, web, id, hacer, rechazar, nueva, compilada, aceptar, puntero, noAntes } =
+    await sembrado(t, UNO, { formatoUno: true });
+  // La que habría dejado a medias una ejecución anterior al formato 2.
+  const deDos = await compilada(DOS);
+  await hacer('publicar', deDos);
+  const pendiente = pasarAFormatoUno(deDos.entrega);
+  almacen.escribir(`sdk-versiones/publicaciones/${pendiente}.tar.gz`, comprimir(deDos.entrega));
+  almacen.escribir(PUNTERO, JSON.stringify({ formato: 1, vigente: id, candidata: pendiente, noAntes: noAntes() }));
+  web.publicacion = deDos.entrega; // pudo llegar a servirse
+
+  const antes = new Map(almacen.blobs);
+  const { trabajo, entrega } = nueva();
+  await rechazar('continuar', { trabajo, entrega }, 'candidata', 'formato_anterior');
+  assert.ok(!fs.existsSync(entrega), 'no queda nada que se pueda subir');
+  const { ejecucion, intento } = deDos;
+  await rechazar('aceptar', { entrega: deDos.entrega, operacion: 'continuar', ejecucion, intento },
+    'candidata', 'formato_anterior');
+  await rechazar('publicar', await compilada(DOS), 'estado', 'candidata_pendiente');
+  assert.deepEqual(almacen.blobs, antes);
+
+  const opciones = nueva();
+  const vuelta = await hacer('volver', { ...opciones, elegida: id });
+  assert.deepEqual([vuelta.subir, vuelta.anterior], [true, pendiente]);
+  exigirFormatoVigente(opciones.entrega);
+  const servidas = new Set(rutas(opciones.entrega));
+  assert.deepEqual(rutas(deDos.entrega).filter((ruta) => !servidas.has(ruta)), []);
+
+  web.publicacion = opciones.entrega;
+  await hacer('verificar', { entrega: opciones.entrega, anterior: join(opciones.trabajo, 'anterior') });
+  await aceptar(opciones, 'volver');
+  assert.deepEqual(puntero(), { formato: 1, vigente: vuelta.id, candidata: null });
+});
+
+test('con otro Strict-Transport-Security, ni se publica sobre la vigente ni se verifica la candidata', async (t) => {
+  const { almacen, web, hacer, rechazar, ejecutar, compilada, aceptar } = await sembrado(t);
+  const antes = new Map(almacen.blobs);
+  web.https = HTTPS_DE_AZURE;
+  await rechazar('publicar', await compilada(DOS), 'web', 'no_sirve_la_vigente');
+  assert.deepEqual(almacen.blobs, antes);
+
+  web.https = undefined;
+  const opciones = await compilada(DOS);
+  await hacer('publicar', opciones);
+  web.publicacion = opciones.entrega;
+  const orden = { entrega: opciones.entrega, anterior: join(opciones.trabajo, 'anterior') };
+  const exacta = HTTPS_SOLO_AQUI['Strict-Transport-Security'];
+  for (const [https, clase] of [[HTTPS_DE_AZURE, 'https_distinto'], [[exacta, exacta], 'https_repetido']]) {
+    web.https = https;
+    const { codigo, datos } = await ejecutar('verificar', orden);
+    assert.deepEqual([codigo, datos.ok, datos.https.fallos], [1, false, [{ clase, n: datos.https.total }]]);
+  }
+  web.https = undefined;
+  await hacer('verificar', orden);
+  await aceptar(opciones, 'publicar');
 });
 
 // ---- Candidata pendiente ----

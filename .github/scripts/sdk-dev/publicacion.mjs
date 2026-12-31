@@ -15,9 +15,8 @@ import { entregar } from './entregar.mjs';
 import { comprobarFusion } from './integridad-fusion.mjs';
 import { montar } from './montar.mjs';
 import { politica } from './politica.mjs';
-import { generar } from './rutas.mjs';
+import { FORMATO, FORMATOS, configurar } from './rutas.mjs';
 
-const FORMATO = 1;
 const TIPOS = ['inicial', 'nueva', 'vuelta'];
 const CAMPOS = ['alias', 'anterior', 'formato', 'inventario', 'lote', 'revision', 'tipo', 'widgetConservados'];
 const REVISION = /^[0-9a-f]{40}$/;
@@ -151,8 +150,8 @@ export const leerJson = (camino, paso) => interpretar(leerFichero(camino, paso),
 
 // ---- Comprobación ----
 
-// El sitio tiene exactamente los ficheros del inventario, la configuración que les corresponde y la portada.
-function comprobarSitio(sitio, inventario, lote) {
+// El sitio tiene exactamente los ficheros del inventario, la configuración que les da su formato y la portada.
+function comprobarSitio(sitio, { formato, inventario, lote }) {
   const esperados = new Set([...inventario.map(({ ruta }) => ruta), CONFIGURACION, PORTADA]);
   const hallados = listar(sitio, 'sitio');
   const sobran = hallados.filter((ruta) => !esperados.has(ruta)).length;
@@ -162,7 +161,7 @@ function comprobarSitio(sitio, inventario, lote) {
       [{ clase: 'faltan', n: faltan }, { clase: 'sobran', n: sobran }].filter(({ n }) => n > 0));
   }
   // La misma forma que escribe montar.mjs.
-  const configuracion = `${JSON.stringify(generar(inventario), null, 2)}\n`;
+  const configuracion = `${JSON.stringify(configurar(inventario, formato), null, 2)}\n`;
   if (!leerFichero(join(sitio, CONFIGURACION), 'sitio').equals(Buffer.from(configuracion))) {
     detener('sitio', 'configuracion_distinta');
   }
@@ -176,7 +175,7 @@ function comprobarSitio(sitio, inventario, lote) {
 
 function comprobarManifiesto(datos) {
   const esObjeto = datos !== null && typeof datos === 'object' && !Array.isArray(datos);
-  if (!esObjeto || !isDeepStrictEqual(Object.keys(datos).sort(), CAMPOS) || datos.formato !== FORMATO) {
+  if (!esObjeto || !isDeepStrictEqual(Object.keys(datos).sort(), CAMPOS) || !FORMATOS.includes(datos.formato)) {
     detener('manifiesto', 'formato_desconocido');
   }
   const { tipo, revision, anterior, inventario, widgetConservados } = datos;
@@ -215,7 +214,7 @@ function abrir(carpeta, idEsperado) {
   exigirCarpeta(publicacion.sitio, 'sitio');
   // Junto al sitio no puede haber nada: es la carpeta desde la que se sube.
   if (!isDeepStrictEqual(readdirSync(dirname(publicacion.sitio)), ['sitio'])) detener('sitio', 'publicable_con_mas');
-  comprobarSitio(publicacion.sitio, publicacion.datos.inventario, publicacion.datos.lote);
+  comprobarSitio(publicacion.sitio, publicacion.datos);
   return publicacion;
 }
 
@@ -233,17 +232,16 @@ function resumir({ id, datos: { tipo, revision, anterior, alias, inventario, wid
 // ---- Formación ----
 
 // Añade la portada, coloca el sitio, lo comprueba y escribe el manifiesto lo último: sin él no hay publicación.
-function cerrar(salida, datos) {
+// Siempre en el formato vigente, sea cual sea el de la publicación de la que se parte o a la que se vuelve.
+function cerrar(salida, contenido) {
+  const datos = { formato: FORMATO, ...contenido };
   const montado = join(salida, 'trabajo/sitio');
   dar('cierre', () => {
     escribir(join(montado, PORTADA), TEXTO_PORTADA);
     renameSync(montado, join(salida, 'publicable/sitio'));
   });
-  comprobarSitio(join(salida, 'publicable/sitio'), datos.inventario, datos.lote);
-  dar('cierre', () => escribir(
-    join(salida, 'privado/publicacion.json'),
-    `${JSON.stringify({ formato: FORMATO, ...datos }, null, 2)}\n`,
-  ));
+  comprobarSitio(join(salida, 'publicable/sitio'), datos);
+  dar('cierre', () => escribir(join(salida, 'privado/publicacion.json'), `${JSON.stringify(datos, null, 2)}\n`));
   return resumir(leerPublicacion(salida));
 }
 
@@ -262,7 +260,7 @@ export function iniciar({ sitio, inventario: fichero, salida, revision = null })
   const leido = leerInventario(fichero);
   const inventario = dar('inventario', () => politica(leido)).sort((a, b) => (a.ruta < b.ruta ? -1 : 1));
   const { lote, alias } = dar('lote', () => actual(inventario));
-  comprobarSitio(sitio, inventario, lote);
+  comprobarSitio(sitio, { formato: FORMATO, inventario, lote });
 
   crearSalida(salida);
   dar('montaje', () => montar(inventario, sitio, join(salida, 'trabajo/sitio')));

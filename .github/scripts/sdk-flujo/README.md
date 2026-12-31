@@ -6,8 +6,8 @@ Las piezas que forman y comprueban una publicación están en [`../sdk-dev`](../
 
 ## Operaciones
 
-- **`publicar`**: con cada push a `development`, o a mano. Si lo compilado es lo que ya está publicado, no sube nada.
-- **`continuar`**: a mano. Sube otra vez la candidata pendiente y la verifica.
+- **`publicar`**: con cada push a `development`, o a mano. Si lo compilado es lo que ya está publicado, no sube nada, salvo que lo publicado sea de un [formato](../sdk-dev/README.md#formato) anterior.
+- **`continuar`**: a mano. Sube otra vez la candidata pendiente y la verifica. No admite una de un formato anterior.
 - **`volver`**: a mano, con el `id` de una publicación aceptada en `elegida`. No compila.
 
 Se lanzan desde **Actions › Deploy to Dev CDN › Run workflow**, siempre sobre `development`.
@@ -51,8 +51,10 @@ De `package.json` solo salen el nombre y la versión.
 
 **Falla al subir o después.** La candidata queda pendiente y no se publica nada más. No se vuelve atrás de forma automática. Solo hay dos salidas:
 
-- **Fue algo pasajero:** `continuar`.
+- **Fue algo pasajero:** `continuar`. Si responde `candidata` / `formato_anterior`, esa candidata ya no se puede subir: hay que usar `volver`.
 - **Está mal, o no se sabe si llegó a servirse:** `volver` con el `id` de la vigente, que está en `actual.json`. Conserva las versiones y los recursos de la candidata, que alguien puede tener ya cargados. Esa vuelta se archivó antes de subirla.
+
+Si `verificar` da fallos en `https` también en la repetición, la web no sirve la cabecera de la configuración publicada. Todas las publicaciones llevan la misma, así que `volver` no lo arregla: hay que averiguar por qué antes de repetir con `continuar`.
 
 No se debe subir a mano la publicación vigente: dejarían de responder los ficheros de la candidata.
 

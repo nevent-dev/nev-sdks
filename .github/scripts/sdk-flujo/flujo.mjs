@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   comprobar, detener, leerPublicacion, preparar as formar, volver as formarVuelta,
 } from '../sdk-dev/publicacion.mjs';
+import { FORMATO } from '../sdk-dev/rutas.mjs';
 import { verificar as cotejarWeb } from '../sdk-dev/verificacion.mjs';
 import { exigirVersiones } from './admision.mjs';
 import { comprimir, esId, extraer } from './archivo.mjs';
@@ -61,6 +62,9 @@ async function esperarCaducidad({ noAntes }, { ahora, esperar }) {
 async function esperarTurno(puntero, { desde, hasta }, medios) {
   if (contarPerdidas(desde, hasta) > 0) await esperarCaducidad(puntero, medios);
 }
+
+// Las de un formato anterior llevan otra configuración: se vuelve a ellas o desde ellas, pero no se suben más.
+const enFormatoVigente = (publicacion) => leerPublicacion(publicacion).datos.formato === FORMATO;
 
 // Lo que ha salido de la última compilación, sin lo que se conserva de otra anterior.
 function loteCompilado(publicacion) {
@@ -122,7 +126,8 @@ export async function publicar({ trabajo, entrega, compilado, fuentes, revision,
   await exigirServida(vigente, { url, puntero }, medios); // también si luego no hay cambios
   // Vuelve a revisar el contenido: solo admite dudas en lo que ya está publicado igual.
   const resumen = formar({ anterior: vigente, paquetes: join(compilado, 'packages'), revision, salida });
-  if (isDeepStrictEqual(loteCompilado(salida), loteCompilado(vigente))) return { subir: false, id: puntero.vigente };
+  const sinCambios = enFormatoVigente(vigente) && isDeepStrictEqual(loteCompilado(salida), loteCompilado(vigente));
+  if (sinCambios) return { subir: false, id: puntero.vigente };
 
   await esperarTurno(puntero, { desde: vigente, hasta: salida }, medios);
   // Lo último antes de proponer: un commit que ya no es la punta lo publica la ejecución del siguiente.
@@ -158,10 +163,16 @@ export async function volver({ trabajo, entrega, elegida, ...ejecucion }, medios
   return { subir: true, ...resumen, recuperacion };
 }
 
-/** Recupera la candidata pendiente para subirla otra vez, tal como se archivó. */
+/**
+ * Recupera la candidata pendiente para subirla otra vez, tal como se archivó. Si es de un formato anterior se
+ * rechaza sin dejar nada en `entrega`: de ella solo se sale con volver().
+ */
 export async function continuar({ trabajo, entrega }, { archivo }) {
   const { candidata } = await archivo.leerPuntero();
   if (candidata === null) detener('estado', 'sin_candidata');
+  const pendiente = join(trabajo, 'candidata');
+  await recuperar(archivo, candidata, pendiente);
+  if (!enFormatoVigente(pendiente)) detener('candidata', 'formato_anterior');
   await recuperar(archivo, candidata, entrega);
   await recuperar(archivo, leerPublicacion(entrega).datos.anterior, join(trabajo, 'anterior'));
   return { subir: true, ...comprobar({ publicacion: entrega, id: candidata }) };
@@ -173,6 +184,7 @@ export async function continuar({ trabajo, entrega }, { archivo }) {
  */
 export async function aceptar({ entrega, operacion, ...ejecucion }, { archivo, ahora }) {
   exigirEjecucion(ejecucion);
+  if (!enFormatoVigente(entrega)) detener('candidata', 'formato_anterior');
   const registro = describir(entrega, operacion, ejecucion);
   const puntero = await archivo.leerPuntero();
   if (puntero.candidata !== registro.id) detener('estado', 'no_es_la_candidata');

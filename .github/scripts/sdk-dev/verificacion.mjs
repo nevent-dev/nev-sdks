@@ -5,11 +5,36 @@ import { comparar as compararContenido } from './cotejar.mjs';
 import { medir } from './medir-http.mjs';
 import { comprobarAusencias } from './negativas.mjs';
 import { detener, leerPublicacion } from './publicacion.mjs';
+import { HTTPS_SOLO_AQUI } from './rutas.mjs';
 
 // Un servidor puede omitir CORS si la petición no trae Origin.
 const ORIGIN = 'https://origen-sintetico.invalid';
 const CERRADAS = [401, 403, 404];
 const PLAZO_MS = 15_000;
+
+// Un navegador atiende Strict-Transport-Security en cualquier respuesta, también en un 404. Las cabeceras
+// repetidas llegan unidas por comas, así que exigir el valor exacto descarta también las repeticiones.
+function falloDeHttps(valor) {
+  if (valor === HTTPS_SOLO_AQUI) return null;
+  if (valor === null) return 'https_ausente';
+  return valor.includes(',') ? 'https_repetido' : 'https_distinto';
+}
+
+// Envuelve `solicitar` para mirar esa cabecera en todas las respuestas, sin alterarlas.
+function vigilarHttps(solicitar) {
+  const cuenta = new Map();
+  let total = 0;
+  return {
+    solicitar: async (direccion, opciones) => {
+      const respuesta = await solicitar(direccion, opciones);
+      const clase = falloDeHttps(respuesta.headers.get('strict-transport-security'));
+      total++;
+      if (clase !== null) cuenta.set(clase, (cuenta.get(clase) ?? 0) + 1);
+      return respuesta;
+    },
+    resumir: () => ({ total, fallos: [...cuenta].map(([clase, n]) => ({ clase, n })) }),
+  };
+}
 
 // Las rutas que tenía la publicación anterior y ya no están no pueden seguir respondiendo.
 async function comprobarRetiradas(url, rutas, solicitar) {
@@ -35,13 +60,17 @@ async function comprobarRetiradas(url, rutas, solicitar) {
  * - url: `https://dominio`, sin puerto, ruta ni barra final.
  * - anterior: opcional, la publicación sobre la que se preparó. Añade la comprobación de rutas retiradas.
  *
- * Devuelve {ok, id, comprobados, contenido, cabeceras, ausencias, retiradas}, sin rutas ni direcciones.
+ * Devuelve {ok, id, comprobados, contenido, cabeceras, ausencias, retiradas, https}, sin rutas ni direcciones.
  * `contenido` es null o el primer fallo, con el índice del fichero en el inventario del manifiesto.
+ * `https` es null en el formato 1, que no fija Strict-Transport-Security. En los demás lo exige en todas las
+ * respuestas, incluidas la portada y las rutas que no existen.
  */
-export async function verificar({ publicacion, url, anterior, solicitar }) {
-  const { id, datos: { anterior: idAnterior, inventario } } = leerPublicacion(publicacion);
+export async function verificar({ publicacion, url, anterior, solicitar: pedir }) {
+  const { id, datos: { formato, anterior: idAnterior, inventario } } = leerPublicacion(publicacion);
   const previa = anterior === undefined ? null : leerPublicacion(anterior, idAnterior);
 
+  const vigilancia = formato === 1 ? null : vigilarHttps(pedir);
+  const solicitar = vigilancia?.solicitar ?? pedir;
   const conOrigin = (direccion, opciones) => solicitar(direccion, { ...opciones, headers: { Origin: ORIGIN } });
   const medida = await medir(url, inventario.map(({ ruta, bytes, sha256 }) => ({ ruta, bytes, sha256 })), conOrigin);
   if (medida.clase === 'origen_invalido') detener('url', 'no_valida');
@@ -55,13 +84,16 @@ export async function verificar({ publicacion, url, anterior, solicitar }) {
   const retiradas = await comprobarRetiradas(
     url, (previa?.datos.inventario ?? []).map(({ ruta }) => ruta).filter((ruta) => !publicadas.has(ruta)), solicitar,
   );
+  const https = vigilancia?.resumir() ?? null;
   return {
-    ok: contenido === null && [cabeceras, fallos, retiradas.fallos].every((lista) => lista.length === 0),
+    ok: contenido === null &&
+      [cabeceras, fallos, retiradas.fallos, https?.fallos ?? []].every((lista) => lista.length === 0),
     id,
     comprobados: medida.ok ? medida.inventario.length : 0,
     contenido,
     cabeceras,
     ausencias: { estados, raizVacia, fallos },
     retiradas,
+    https,
   };
 }

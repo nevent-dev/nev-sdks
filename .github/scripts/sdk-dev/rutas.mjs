@@ -32,6 +32,13 @@ const ACTIVO = /javascript|ecmascript|html|xml|css/;
 
 const CONFIGURACION = 'staticwebapp.config.json';
 
+/** El formato de toda publicación que se forme, también al volver a otra anterior. */
+export const FORMATO = 2;
+/** Los que se saben leer. Lo archivado se comprueba con la configuración de su formato, que ya no cambia. */
+export const FORMATOS = [1, FORMATO];
+/** Strict-Transport-Security desde el formato 2. Sin él, Azure pone el suyo, que alcanza a los subdominios. */
+export const HTTPS_SOLO_AQUI = 'max-age=10886400';
+
 const extensionDe = (ruta) => ruta.slice(ruta.lastIndexOf('.'));
 // Solo se toleran espacios alrededor de las comas y en los extremos.
 const normalizarCache = (valor) => valor.split(',').map((parte) => parte.trim()).join(', ');
@@ -99,4 +106,15 @@ export function generar(inventario) {
       ]),
     ),
   };
+}
+
+/**
+ * Devuelve la configuración completa del sitio en una publicación de ese formato. En el 1 es la de generar();
+ * el 2 le añade Strict-Transport-Security solo para el propio dominio.
+ */
+export function configurar(inventario, formato) {
+  if (!FORMATOS.includes(formato)) throw new Error('formato desconocido');
+  const base = generar(inventario);
+  if (formato === 1) return base;
+  return { globalHeaders: { 'Strict-Transport-Security': HTTPS_SOLO_AQUI }, ...base };
 }
