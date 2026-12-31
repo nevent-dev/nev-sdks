@@ -12,22 +12,25 @@ const ORIGIN = 'https://origen-sintetico.invalid';
 const CERRADAS = [401, 403, 404];
 const PLAZO_MS = 15_000;
 
-// Un navegador atiende Strict-Transport-Security en cualquier respuesta, también en un 404. Las cabeceras
-// repetidas llegan unidas por comas, así que exigir el valor exacto descarta también las repeticiones.
+// Un navegador atiende Strict-Transport-Security en cualquier respuesta, también en un 404: si viene, tiene que
+// ser la exacta. Las repetidas llegan unidas por comas, así que el valor exacto descarta también las repeticiones.
 function falloDeHttps(valor) {
   if (valor === HTTPS_SOLO_AQUI) return null;
   if (valor === null) return 'https_ausente';
   return valor.includes(',') ? 'https_repetido' : 'https_distinto';
 }
 
-// Envuelve `solicitar` para mirar esa cabecera en todas las respuestas, sin alterarlas.
-function vigilarHttps(solicitar) {
+// Envuelve `solicitar` para mirar esa cabecera en todas las respuestas, sin alterarlas. Azure no la pone en sus
+// propios 404: solo ahí puede faltar, y solo si la dirección no está en `presentes`, las que tienen que responder.
+function vigilarHttps(solicitar, presentes) {
   const cuenta = new Map();
   let total = 0;
   return {
     solicitar: async (direccion, opciones) => {
       const respuesta = await solicitar(direccion, opciones);
-      const clase = falloDeHttps(respuesta.headers.get('strict-transport-security'));
+      const valor = respuesta.headers.get('strict-transport-security');
+      const puedeFaltar = respuesta.status === 404 && !presentes.has(direccion);
+      const clase = valor === null && puedeFaltar ? null : falloDeHttps(valor);
       total++;
       if (clase !== null) cuenta.set(clase, (cuenta.get(clase) ?? 0) + 1);
       return respuesta;
@@ -63,13 +66,14 @@ async function comprobarRetiradas(url, rutas, solicitar) {
  * Devuelve {ok, id, comprobados, contenido, cabeceras, ausencias, retiradas, https}, sin rutas ni direcciones.
  * `contenido` es null o el primer fallo, con el índice del fichero en el inventario del manifiesto.
  * `https` es null en el formato 1, que no fija Strict-Transport-Security. En los demás lo exige en todas las
- * respuestas, incluidas la portada y las rutas que no existen.
+ * respuestas, incluida la portada. Solo puede faltar en el 404 de una ruta que no debe existir.
  */
 export async function verificar({ publicacion, url, anterior, solicitar: pedir }) {
   const { id, datos: { formato, anterior: idAnterior, inventario } } = leerPublicacion(publicacion);
   const previa = anterior === undefined ? null : leerPublicacion(anterior, idAnterior);
 
-  const vigilancia = formato === 1 ? null : vigilarHttps(pedir);
+  const presentes = new Set(['', 'index.html', ...inventario.map(({ ruta }) => ruta)].map((ruta) => `${url}/${ruta}`));
+  const vigilancia = formato === 1 ? null : vigilarHttps(pedir, presentes);
   const solicitar = vigilancia?.solicitar ?? pedir;
   const conOrigin = (direccion, opciones) => solicitar(direccion, { ...opciones, headers: { Origin: ORIGIN } });
   const medida = await medir(url, inventario.map(({ ruta, bytes, sha256 }) => ({ ruta, bytes, sha256 })), conOrigin);
