@@ -1,5 +1,7 @@
 name: Deploy to Dev CDN
 
+# Publica las bibliotecas en la web de DEV y guarda cada publicación en un archivo privado, desde el que se puede
+# volver sin compilar. Funcionamiento y recuperación: .github/scripts/sdk-flujo/README.md
 on:
   push:
     branches:
@@ -7,27 +9,50 @@ on:
   # The sync-main-to-development workflow starts it after a back-merge: its GITHUB_TOKEN push starts no
   # workflow.
   workflow_dispatch:
+    inputs:
+      operacion:
+        description: Qué hacer
+        type: choice
+        options:
+          - publicar
+          - continuar
+          - volver
+        default: publicar
+      elegida:
+        description: 'Solo para volver: id de la publicación aceptada'
+        type: string
+        default: ''
 
-# A newer trunk push supersedes a running development deploy.
+permissions: {}
+
+# Una publicación a medias no se puede cortar. Se agrupa por rama para que una ejecución manual desde otra, que no
+# publica nada, no quite el turno a la de development.
 concurrency:
-  group: deploy-dev
-  cancel-in-progress: true
+  group: deploy-dev-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  deploy:
-    name: Deploy to dev.neventapps.com
+  # Ejecuta código de dependencias: no tiene identidad, entorno ni secretos.
+  compilar:
+    name: Compilar
+    if: github.ref == 'refs/heads/development' && (github.event_name == 'push' || inputs.operacion == 'publicar')
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      punta: ${{ steps.entregar.outputs.punta }}
+      artefacto: ${{ steps.entregar.outputs.artefacto }}
+      sha256: ${{ steps.entregar.outputs.sha256 }}
     steps:
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          aws-region: eu-west-1
-
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -58,111 +83,214 @@ jobs:
       # parte del Plan 4 (versionado CDN + SRI del widget).
       - name: Point widget shell at dev API
         run: |
-          sed -i 's|https://api.nevent.es|https://api.dev.nevent.es|g' packages/widget/dist/shell.html
-          grep -c "api.dev.nevent.es" packages/widget/dist/shell.html
-
-      - name: Extract versions
-        id: version
-        run: |
-          SUBS_VERSION=$(node -p "require('./packages/subscriptions/package.json').version")
-          CHATBOT_VERSION=$(node -p "require('./packages/chatbot/package.json').version")
-          echo "subs_version=$SUBS_VERSION" >> ${GITHUB_OUTPUT}
-          echo "chatbot_version=$CHATBOT_VERSION" >> ${GITHUB_OUTPUT}
-          echo "Extracted subscriptions version: $SUBS_VERSION"
-          echo "Extracted chatbot version: $CHATBOT_VERSION"
-
-      # ── Subscriptions SDK ────────────────────────────────────────────────────
-
-      - name: Upload subscriptions to S3 (versioned path)
-        run: |
-          aws s3 sync packages/subscriptions/dist/ \
-            s3://dev-nevent-sdks/subs/v${{ steps.version.outputs.subs_version }}/ \
-            --region eu-west-1 \
-            --delete \
-            --cache-control "public, max-age=31536000, immutable"
-
-      - name: Upload subscriptions to S3 (latest alias)
-        run: |
-          aws s3 sync packages/subscriptions/dist/ \
-            s3://dev-nevent-sdks/subs/latest/ \
-            --region eu-west-1 \
-            --delete \
-            --cache-control "public, max-age=300"
-
-      # ── Chatbot SDK ──────────────────────────────────────────────────────────
-
-      - name: Upload chatbot to S3 (versioned path)
-        run: |
-          aws s3 sync packages/chatbot/dist/ \
-            s3://dev-nevent-sdks/chatbot/v${{ steps.version.outputs.chatbot_version }}/ \
-            --region eu-west-1 \
-            --delete \
-            --cache-control "public, max-age=31536000, immutable"
-
-      - name: Upload chatbot to S3 (latest alias)
-        run: |
-          chatbot_latest="s3://dev-nevent-sdks/chatbot/latest"
-          # Publish new chunks first and retain chunks referenced by cached SDKs.
-          if [ -d packages/chatbot/dist/locales ]; then
-            aws s3 sync packages/chatbot/dist/locales/ \
-              "$chatbot_latest/locales/" \
-              --region eu-west-1 \
-              --cache-control "public, max-age=31536000, immutable"
+          shell=packages/widget/dist/shell.html
+          sed -i 's|https://api.nevent.es|https://api.dev.nevent.es|g' "$shell"
+          grep -Eq '<meta[^>]*nevw-api[^>]*https://api\.dev\.nevent\.es' "$shell"
+          grep -Eq '<meta[^>]*connect-src[^>]*https://api\.dev\.nevent\.es' "$shell"
+          if grep -q 'https://api\.nevent\.es' "$shell"; then
+            echo "::error::El shell conserva el origen de producción"
+            exit 1
           fi
-          aws s3 sync packages/chatbot/dist/ \
-            "$chatbot_latest/" \
-            --region eu-west-1 \
-            --exclude 'locales/*' \
-            --delete \
-            --cache-control "public, max-age=300"
 
-      # ── Widget (chat embebible) ──────────────────────────────────────────────
-      # El snippet que emite nev-api (widget.embed.cdn-base-url) carga
-      # {cdn}/widget/v1/loader.js, y el loader resuelve ./shell.html relativo a
-      # su propio src — subir dist/ entero a widget/v1/ reproduce ese layout.
-      # Ruta mutable en dev → cache corta, sin alias latest.
-
-      - name: Upload widget to S3 (widget/v1)
+      # El artefacto es público. Con un fichero inesperado, un indicio de credencial o cualquier duda no se sube
+      # nada: se revisa en privado y se corrige en el código.
+      - name: Admitir lo compilado
         run: |
-          aws s3 sync packages/widget/dist/ \
-            s3://dev-nevent-sdks/widget/v1/ \
-            --region eu-west-1 \
-            --delete \
-            --cache-control "public, max-age=300"
+          mkdir "$RUNNER_TEMP/admision"
+          node .github/scripts/sdk-flujo/cli.mjs admitir --paquetes "$GITHUB_WORKSPACE/packages" \
+            --trabajo "$RUNNER_TEMP/admision" --salida "$RUNNER_TEMP/admitido"
 
-      # ── CloudFront Invalidation ──────────────────────────────────────────────
-
-      - name: Invalidate CloudFront cache
+      - name: Preparar la entrega
+        id: entregar
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          aws cloudfront create-invalidation \
-            --distribution-id ${{ secrets.CLOUDFRONT_DEV_DISTRIBUTION_ID }} \
-            --paths "/subs/latest/*" "/chatbot/latest/*" "/widget/v1/*"
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          tar -cf "$RUNNER_TEMP/compilado.tar" -C "$RUNNER_TEMP/admitido" packages
+          huella=$(sha256sum "$RUNNER_TEMP/compilado.tar" | cut -d ' ' -f 1)
+          # Un commit que ya no es la punta no se publica: lo hará la ejecución del siguiente.
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/development" --jq .object.sha)
+          punta=true
+          if [[ "$actual" != "$GITHUB_SHA" ]]; then
+            punta=false
+            echo "::notice::development ha avanzado: esta ejecución no publica"
+          fi
+          {
+            echo "punta=$punta"
+            echo "artefacto=sdk-dev-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+            echo "sha256=$huella"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Deployment summary
+      - name: Entregar lo compilado
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.entregar.outputs.artefacto }}
+          path: ${{ runner.temp }}/compilado.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # Tiene la identidad del archivo: solo ejecuta los scripts del repositorio, sin instalar dependencias.
+  publicar:
+    name: Publicar
+    needs: compilar
+    if: >-
+      !cancelled() && github.repository == 'nevent-dev/nev-sdks' && github.ref == 'refs/heads/development' &&
+      ((needs.compilar.result == 'success' && needs.compilar.outputs.punta == 'true') ||
+      (needs.compilar.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.operacion != 'publicar'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: azure-sdk-dev
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      OPERACION: ${{ github.event_name == 'push' && 'publicar' || inputs.operacion }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Recibir lo compilado
+        if: env.OPERACION == 'publicar'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.compilar.outputs.artefacto }}
+          path: ${{ runner.temp }}/recibido
+
+      - name: Verificar lo compilado
+        if: env.OPERACION == 'publicar'
+        env:
+          HUELLA: ${{ needs.compilar.outputs.sha256 }}
         run: |
-          echo "## Deployment Complete! :rocket:" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "**Environment:** Development" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "---" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### @nevent/subscriptions v${{ steps.version.outputs.subs_version }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "https://dev.neventapps.com/subs/latest/nevent-subscriptions.js" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### @nevent/chatbot v${{ steps.version.outputs.chatbot_version }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "https://dev.neventapps.com/chatbot/latest/nevent-chatbot.js" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### @nevent/widget (chat embebible)" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "https://dev.neventapps.com/widget/v1/loader.js" >> $GITHUB_STEP_SUMMARY
-          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "El snippet completo lo genera el admin en Chatbot → Canal web" >> $GITHUB_STEP_SUMMARY
-          echo "(POST /admin/widget/installations/{id}/embed-code)." >> $GITHUB_STEP_SUMMARY
+          cd "$RUNNER_TEMP/recibido"
+          echo "$HUELLA  compilado.tar" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/compilado"
+          tar -xf compilado.tar -C "$RUNNER_TEMP/compilado"
+
+      # GitHub tapa el secreto entero, pero la acción de subida puede escribir solo el dominio.
+      - name: Tapar el dominio de la web
+        env:
+          SDK_WEB_URL: ${{ secrets.SDK_WEB_URL }}
+        run: |
+          [[ "$SDK_WEB_URL" =~ ^https://[a-z0-9.-]+$ ]]
+          dominio="${SDK_WEB_URL#https://}"
+          echo "::add-mask::$dominio"
+          echo "::add-mask::${dominio%%.*}"
+
+      - name: Login to Azure
+        uses: Azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # El token se pide una sola vez, recién iniciada la sesión, y dura más que este trabajo.
+      - name: Obtener acceso al archivo
+        run: |
+          umask 077
+          mkdir "$RUNNER_TEMP/flujo"
+          az account get-access-token --resource https://storage.azure.com/ --query accessToken --output tsv \
+            > "$RUNNER_TEMP/acceso"
+          test -s "$RUNNER_TEMP/acceso"
+
+      - name: Preparar y archivar la candidata
+        id: candidata
+        env:
+          SDK_ARCHIVO_CUENTA: ${{ secrets.SDK_ARCHIVO_CUENTA }}
+          SDK_ARCHIVO_ACCESO: ${{ runner.temp }}/acceso
+          SDK_WEB_URL: ${{ secrets.SDK_WEB_URL }}
+          # Para comprobar, justo antes de proponer, que este commit sigue siendo la punta.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Se lee del evento para que no salga en el registro.
+          elegida=$(jq -r '.inputs.elegida // empty' "$GITHUB_EVENT_PATH")
+          opciones=(--trabajo "$RUNNER_TEMP/flujo" --entrega "$GITHUB_WORKSPACE/entrega")
+          ejecucion=(--ejecucion "$GITHUB_RUN_ID" --intento "$GITHUB_RUN_ATTEMPT")
+          case "$OPERACION" in
+            publicar)
+              opciones+=(--compilado "$RUNNER_TEMP/compilado" --fuentes "$GITHUB_WORKSPACE/packages")
+              opciones+=(--revision "$GITHUB_SHA" "${ejecucion[@]}")
+              ;;
+            volver) opciones+=(--elegida "$elegida" "${ejecucion[@]}") ;;
+            continuar) ;;
+            *) exit 1 ;;
+          esac
+          codigo=0
+          node .github/scripts/sdk-flujo/cli.mjs "$OPERACION" "${opciones[@]}" > "$RUNNER_TEMP/candidata.json" || codigo=$?
+          cat "$RUNNER_TEMP/candidata.json"
+          [[ "$codigo" == 0 ]]
+          jq -r '"subir=\(.subir)"' "$RUNNER_TEMP/candidata.json" >> "$GITHUB_OUTPUT"
+
+      # Lo que se sube es la copia releída del archivo, comprobada justo antes.
+      - name: Comprobar la candidata
+        if: steps.candidata.outputs.subir == 'true'
+        run: |
+          id=$(jq -er .id "$RUNNER_TEMP/flujo/detalle.json")
+          codigo=0
+          node .github/scripts/sdk-dev/cli.mjs comprobar --publicacion "$GITHUB_WORKSPACE/entrega" --id "$id" \
+            > "$RUNNER_TEMP/comprobada.json" || codigo=$?
+          jq -c '{ok, paso, clase, fallos, ficheros, bytes}' "$RUNNER_TEMP/comprobada.json"
+          [[ "$codigo" == 0 ]]
+
+      - name: Subir a Azure Static Web Apps
+        if: steps.candidata.outputs.subir == 'true'
+        uses: Azure/static-web-apps-deploy@4d27395796ac319302594769cfe812bd207490b1 # v1
+        with:
+          azure_static_web_apps_api_token: ${{ secrets.AZURE_STATIC_WEB_APPS_API_TOKEN }}
+          action: upload
+          production_branch: development
+          app_location: entrega/publicable/sitio
+          output_location: ""
+          skip_app_build: true
+          skip_api_build: true
+
+      - name: Verificar lo que sirve la web
+        if: steps.candidata.outputs.subir == 'true'
+        env:
+          SDK_WEB_URL: ${{ secrets.SDK_WEB_URL }}
+        run: |
+          verificar() {
+            node .github/scripts/sdk-flujo/cli.mjs verificar --entrega "$GITHUB_WORKSPACE/entrega" \
+              --anterior "$RUNNER_TEMP/flujo/anterior"
+          }
+          if ! verificar; then
+            echo "Puede ser una copia en caché, que dura hasta 300 segundos. Se repite una sola vez."
+            sleep 330
+            verificar
+          fi
+
+      - name: Aceptar la publicación
+        if: steps.candidata.outputs.subir == 'true'
+        env:
+          SDK_ARCHIVO_CUENTA: ${{ secrets.SDK_ARCHIVO_CUENTA }}
+          SDK_ARCHIVO_ACCESO: ${{ runner.temp }}/acceso
+        run: >-
+          node .github/scripts/sdk-flujo/cli.mjs aceptar --entrega "$GITHUB_WORKSPACE/entrega"
+          --operacion "$OPERACION" --ejecucion "$GITHUB_RUN_ID" --intento "$GITHUB_RUN_ATTEMPT"
+
+      - name: Resumen
+        if: always() && steps.candidata.outcome == 'success'
+        env:
+          SUBIR: ${{ steps.candidata.outputs.subir }}
+          ESTADO: ${{ job.status }}
+        run: |
+          {
+            echo '### Bibliotecas en DEV'
+            if jq -e .superada "$RUNNER_TEMP/candidata.json" > /dev/null; then
+              echo '`development` ha avanzado: lo publica la ejecución siguiente.'
+            elif [[ "$SUBIR" != true ]]; then
+              echo 'La compilación es la misma que ya está publicada: no se ha subido nada.'
+            elif [[ "$ESTADO" == success ]]; then
+              echo 'Publicada, verificada y aceptada.'
+            else
+              echo '**No ha terminado.** Si la candidata queda pendiente, no se publicará nada más hasta resolverla.'
+              echo 'Qué hacer: `.github/scripts/sdk-flujo/README.md`'
+            fi
+            jq -r '.alias // empty | "- subs \(.subs), chatbot \(.chatbot)"' "$RUNNER_TEMP/candidata.json"
+          } >> "$GITHUB_STEP_SUMMARY"
